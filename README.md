@@ -43,6 +43,7 @@ Plane Backlog/Todo -> Symphony run -> Gitea PR -> Plane Done -> Symphony dashboa
 
 ## 文档
 
+- [使用指南](docs/usage.zh-CN.md)
 - [本地开发和体验指南](docs/local-development.zh-CN.md)
 - [架构介绍](docs/architecture.zh-CN.md)
 - [本地全栈环境备忘](docs/local-full-stack.md)
