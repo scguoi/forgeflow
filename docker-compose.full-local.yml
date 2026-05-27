@@ -1,0 +1,156 @@
+name: forgeflow-local
+
+services:
+  plane-db:
+    image: postgres:15.7-alpine
+    command: postgres -c 'max_connections=1000'
+    environment:
+      POSTGRES_USER: plane
+      POSTGRES_PASSWORD: plane
+      POSTGRES_DB: plane
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - plane-pgdata:/var/lib/postgresql/data
+
+  plane-redis:
+    image: valkey/valkey:7.2.11-alpine
+    volumes:
+      - plane-redisdata:/data
+
+  plane-mq:
+    image: rabbitmq:3.13.6-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: plane
+      RABBITMQ_DEFAULT_PASS: plane
+      RABBITMQ_DEFAULT_VHOST: plane
+    volumes:
+      - plane-rabbitmq-data:/var/lib/rabbitmq
+
+  plane-minio:
+    image: minio/minio:latest
+    command: server /export --console-address ":9090"
+    environment:
+      MINIO_ROOT_USER: access-key
+      MINIO_ROOT_PASSWORD: secret-key
+    volumes:
+      - plane-uploads:/export
+
+  plane-aio:
+    image: makeplane/plane-aio-community:stable
+    depends_on:
+      - plane-db
+      - plane-redis
+      - plane-mq
+      - plane-minio
+    environment:
+      DOMAIN_NAME: 10.10.118.194
+      SITE_ADDRESS: ":80"
+      WEB_URL: http://10.10.118.194
+      DATABASE_URL: postgresql://plane:plane@plane-db:5432/plane
+      REDIS_URL: redis://plane-redis:6379/
+      AMQP_URL: amqp://plane:plane@plane-mq:5672/plane
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: access-key
+      AWS_SECRET_ACCESS_KEY: secret-key
+      AWS_S3_BUCKET_NAME: uploads
+      AWS_S3_ENDPOINT_URL: http://plane-minio:9000
+      USE_MINIO: "1"
+      MINIO_ENDPOINT_SSL: "0"
+      FILE_SIZE_LIMIT: "10485760"
+      API_KEY_RATE_LIMIT: "600/minute"
+      SECRET_KEY: forgeflow-local-plane-secret-key
+      LIVE_SERVER_SECRET_KEY: forgeflow-local-live-secret-key
+    ports:
+      - "8080:80"
+
+  plane-public:
+    image: nginx:1.27-alpine
+    depends_on:
+      - plane-aio
+    ports:
+      - "80:80"
+    environment:
+      PLANE_PUBLIC_HOST: 10.10.118.194
+    volumes:
+      - ./infra/plane-public.conf:/etc/nginx/conf.d/default.conf:ro
+
+  gitea:
+    image: gitea/gitea:latest-rootless
+    environment:
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__server__DOMAIN: localhost
+      GITEA__server__ROOT_URL: http://localhost:3000/
+      GITEA__server__SSH_DOMAIN: localhost
+      GITEA__server__SSH_PORT: "2222"
+      GITEA__server__START_SSH_SERVER: "true"
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__service__REQUIRE_SIGNIN_VIEW: "false"
+    ports:
+      - "3000:3000"
+      - "2222:2222"
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+
+  forgeflow-worker-1:
+    build:
+      context: ../symphony/elixir
+      dockerfile: Dockerfile.worker-codex
+    image: forgeflow-codex-worker:local
+    volumes:
+      - ${HOME}/.ssh:/host-ssh:ro
+      - ${HOME}/.ssh/id_rsa.pub:/tmp/authorized_keys.pub:ro
+      - ./.local/codex-home:/root/.codex
+      - ./.local/execution-history:/var/lib/forgeflow/execution-history
+      - ./.local/full-stack.env:/etc/forgeflow/full-stack.env:ro
+      - ./scripts/forgeflow-local-after-run:/usr/local/bin/forgeflow-local-after-run:ro
+
+  forgeflow-worker-2:
+    image: forgeflow-codex-worker:local
+    depends_on:
+      - forgeflow-worker-1
+    volumes:
+      - ${HOME}/.ssh:/host-ssh:ro
+      - ${HOME}/.ssh/id_rsa.pub:/tmp/authorized_keys.pub:ro
+      - ./.local/codex-home:/root/.codex
+      - ./.local/execution-history:/var/lib/forgeflow/execution-history
+      - ./.local/full-stack.env:/etc/forgeflow/full-stack.env:ro
+      - ./scripts/forgeflow-local-after-run:/usr/local/bin/forgeflow-local-after-run:ro
+
+  symphony:
+    profiles: ["orchestrator"]
+    build:
+      context: ../symphony/elixir
+      dockerfile: Dockerfile
+    image: forgeflow-symphony:orchestrator
+    depends_on:
+      - plane-aio
+      - gitea
+      - forgeflow-worker-1
+      - forgeflow-worker-2
+    env_file:
+      - ./.local/full-stack.env
+    environment:
+      PLANE_API_BASE_URL: http://plane-aio
+      PLANE_PUBLIC_URL: http://10.10.118.194
+      FORGEFLOW_HISTORY_PATH: /var/lib/forgeflow/execution-history/results.jsonl
+      SYMPHONY_SSH_CONFIG: /app/ssh_config.local-workers
+    ports:
+      - "4001:4000"
+    volumes:
+      - ${HOME}/.ssh:/root/.ssh:ro
+      - ./.local/execution-history:/var/lib/forgeflow/execution-history:ro
+      - ./workflows/WORKFLOW.full-local.md:/app/WORKFLOW.full-local.md:ro
+      - ../symphony/elixir/ssh_config.local-workers:/app/ssh_config.local-workers:ro
+    command:
+      - "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
+      - "/app/WORKFLOW.full-local.md"
+
+volumes:
+  plane-pgdata:
+  plane-redisdata:
+  plane-rabbitmq-data:
+  plane-uploads:
+  gitea-data:
+  gitea-config:

@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+compose_file="${root}/docker-compose.full-local.yml"
+env_file="${root}/.local/full-stack.env"
+env_example="${root}/.local/full-stack.env.example"
+plane_public_url="${PLANE_PUBLIC_URL:-http://localhost}"
+
+compose() {
+  docker compose -f "${compose_file}" "$@"
+}
+
+ensure_env_file() {
+  mkdir -p "${root}/.local"
+
+  if [ ! -f "${env_file}" ]; then
+    cp "${env_example}" "${env_file}"
+  fi
+}
+
+prepare_codex_home() {
+  mkdir -p "${root}/.local/codex-home"
+
+  if [ -f "${HOME}/.codex/auth.json" ]; then
+    cp "${HOME}/.codex/auth.json" "${root}/.local/codex-home/auth.json"
+    chmod 600 "${root}/.local/codex-home/auth.json"
+  fi
+}
+
+wait_http() {
+  local url="$1"
+  local name="$2"
+  local max_attempts="${3:-120}"
+
+  for attempt in $(seq 1 "${max_attempts}"); do
+    if curl -fsS "${url}" >/dev/null 2>&1; then
+      return 0
+    fi
+
+    sleep 2
+  done
+
+  echo "${name} did not become ready at ${url}" >&2
+  return 1
+}
+
+bootstrap_gitea() {
+  wait_http "http://localhost:3000/api/healthz" "Gitea"
+
+  compose exec -T gitea gitea admin user create \
+    --admin \
+    --username forgeflow \
+    --password forgeflow123 \
+    --email forgeflow@example.com \
+    --must-change-password=false >/dev/null 2>&1 || true
+
+  curl -fsS -u forgeflow:forgeflow123 \
+    -X POST "http://localhost:3000/api/v1/user/repos" \
+    -H "Content-Type: application/json" \
+    --data '{"name":"demo-app","private":false,"auto_init":true,"default_branch":"main","description":"ForgeFlow local demo repository"}' \
+    >/dev/null 2>&1 || true
+}
+
+bootstrap_plane() {
+  wait_http "${plane_public_url}/api/instances/" "Plane"
+
+  local bootstrap_path
+  bootstrap_path="$(mktemp)"
+
+  compose exec -T plane-aio python /app/backend/manage.py shell > "${bootstrap_path}" <<'PY'
+import json
+from django.contrib.auth.hashers import make_password
+from django.utils import timezone
+
+from plane.db.models import (
+    APIToken,
+    DEFAULT_STATES,
+    Profile,
+    Project,
+    ProjectMember,
+    State,
+    User,
+    Workspace,
+    WorkspaceMember,
+)
+from plane.license.models import Instance, InstanceAdmin
+
+email = "forgeflow@example.com"
+password = "ForgeFlow123!"
+
+instance = Instance.objects.first()
+if instance is None:
+    raise SystemExit("Plane instance was not registered yet")
+
+user, _ = User.objects.get_or_create(
+    email=email,
+    defaults={
+        "username": "forgeflow",
+        "first_name": "ForgeFlow",
+        "last_name": "Admin",
+        "is_active": True,
+        "is_password_autoset": False,
+    },
+)
+user.username = user.username or "forgeflow"
+user.first_name = user.first_name or "ForgeFlow"
+user.last_name = user.last_name or "Admin"
+user.is_active = True
+user.is_password_autoset = False
+user.password = make_password(password)
+user.last_active = timezone.now()
+user.last_login_time = timezone.now()
+user.token_updated_at = timezone.now()
+user.save()
+
+Profile.objects.get_or_create(user=user, defaults={"company_name": "ForgeFlow"})
+InstanceAdmin.objects.get_or_create(instance=instance, user=user, defaults={"role": 20})
+instance.is_setup_done = True
+instance.instance_name = "ForgeFlow"
+instance.is_telemetry_enabled = False
+instance.save()
+
+workspace, _ = Workspace.objects.get_or_create(
+    slug="forgeflow",
+    defaults={"name": "ForgeFlow", "owner": user},
+)
+if workspace.owner_id != user.id:
+    workspace.owner = user
+    workspace.save(update_fields=["owner"])
+
+WorkspaceMember.objects.get_or_create(workspace=workspace, member=user, defaults={"role": 20})
+
+project, _ = Project.objects.get_or_create(
+    workspace=workspace,
+    identifier="FF",
+    defaults={
+        "name": "ForgeFlow Demo",
+        "description": "Local ForgeFlow end-to-end demo project.",
+        "network": 2,
+        "project_lead": user,
+    },
+)
+ProjectMember.objects.get_or_create(project=project, member=user, defaults={"role": 20})
+
+default_state = None
+for state_data in DEFAULT_STATES:
+    state, _ = State.all_state_objects.get_or_create(
+        project=project,
+        name=state_data["name"],
+        defaults={
+            "workspace": workspace,
+            "color": state_data["color"],
+            "sequence": state_data["sequence"],
+            "group": state_data["group"],
+            "default": state_data.get("default", False),
+            "is_triage": state_data["group"] == "triage",
+        },
+    )
+    if state_data.get("default"):
+        default_state = state
+
+if default_state and project.default_state_id != default_state.id:
+    project.default_state = default_state
+    project.save(update_fields=["default_state"])
+
+token, _ = APIToken.objects.get_or_create(
+    user=user,
+    workspace=workspace,
+    label="ForgeFlow Local Demo",
+    defaults={
+        "description": "Token for the local ForgeFlow full-stack demo.",
+        "is_service": True,
+        "allowed_rate_limit": "600/min",
+    },
+)
+
+print(json.dumps({
+    "PLANE_API_KEY": token.token,
+    "PLANE_WORKSPACE_SLUG": workspace.slug,
+    "PLANE_PROJECT_ID": str(project.id),
+    "PLANE_PROJECT_IDENTIFIER": project.identifier,
+    "PLANE_ASSIGNEE": "",
+    "PLANE_LOGIN_EMAIL": email,
+    "PLANE_LOGIN_PASSWORD": password,
+}))
+PY
+
+  python3 - "${env_file}" "${bootstrap_path}" <<'PY'
+import json
+import pathlib
+import sys
+
+env_path = pathlib.Path(sys.argv[1])
+bootstrap_path = pathlib.Path(sys.argv[2])
+data = json.loads(bootstrap_path.read_text().strip().splitlines()[-1])
+updates = {
+    "PLANE_API_KEY": data["PLANE_API_KEY"],
+    "PLANE_WORKSPACE_SLUG": data["PLANE_WORKSPACE_SLUG"],
+    "PLANE_PROJECT_ID": data["PLANE_PROJECT_ID"],
+    "PLANE_PROJECT_IDENTIFIER": data["PLANE_PROJECT_IDENTIFIER"],
+    "PLANE_ASSIGNEE": data["PLANE_ASSIGNEE"],
+}
+
+lines = env_path.read_text().splitlines() if env_path.exists() else []
+seen = set()
+next_lines = []
+for line in lines:
+    key = line.split("=", 1)[0] if "=" in line else None
+    if key in updates:
+        next_lines.append(f"{key}={updates[key]}")
+        seen.add(key)
+    else:
+        next_lines.append(line)
+
+for key, value in updates.items():
+    if key not in seen:
+        next_lines.append(f"{key}={value}")
+
+env_path.write_text("\n".join(next_lines) + "\n")
+print(json.dumps(data))
+PY
+}
+
+load_env() {
+  ensure_env_file
+  set -a
+  # shellcheck disable=SC1090
+  . "${env_file}"
+  set +a
+}
+
+require_configured_plane() {
+  load_env
+
+  if [ -z "${PLANE_API_KEY:-}" ] || [ -z "${PLANE_WORKSPACE_SLUG:-}" ] || [ -z "${PLANE_PROJECT_ID:-}" ]; then
+    cat >&2 <<EOF
+Plane is not configured yet.
+
+Edit ${env_file} and set:
+- PLANE_API_KEY
+- PLANE_WORKSPACE_SLUG
+- PLANE_PROJECT_ID
+- PLANE_PROJECT_IDENTIFIER
+
+Open Plane at ${plane_public_url}, create a workspace/project, then create an API key from Plane.
+EOF
+    exit 1
+  fi
+}
+
+plane_state_id() {
+  local state_name="$1"
+  local states_path
+  states_path="$(mktemp)"
+
+  curl -fsS \
+    "${plane_public_url}/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/states/" \
+    -H "x-api-key: ${PLANE_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -o "${states_path}"
+
+  python3 - "${states_path}" "${state_name}" <<'PY'
+import json
+import pathlib
+import sys
+
+path, expected_name = sys.argv[1:]
+payload = json.loads(pathlib.Path(path).read_text())
+states = payload.get("results", payload) if isinstance(payload, dict) else payload
+for state in states:
+    if str(state.get("name", "")).lower() == expected_name.lower():
+        print(state["id"])
+        raise SystemExit
+raise SystemExit(f"Plane state named {expected_name} was not found")
+PY
+}
+
+cmd_up() {
+  ensure_env_file
+  prepare_codex_home
+  compose up -d --build plane-aio plane-public gitea forgeflow-worker-1 forgeflow-worker-2
+  bootstrap_gitea
+
+  cat <<EOF
+Local ForgeFlow infrastructure is running.
+
+Open:
+- Plane: ${plane_public_url}
+- Gitea: http://localhost:3000
+
+Gitea demo account:
+- username: forgeflow
+- password: forgeflow123
+- repository: http://localhost:3000/forgeflow/demo-app
+
+Next:
+1. Run: scripts/local-full-stack bootstrap-plane
+2. Run: scripts/local-full-stack start
+EOF
+}
+
+cmd_bootstrap_plane() {
+  ensure_env_file
+  local result
+  result="$(bootstrap_plane)"
+  compose restart plane-aio >/dev/null
+  wait_http "${plane_public_url}/api/instances/" "Plane"
+
+  cat <<EOF
+Plane is bootstrapped.
+
+Local Plane account:
+- email: $(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["PLANE_LOGIN_EMAIL"])' <<<"${result}")
+- password: $(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["PLANE_LOGIN_PASSWORD"])' <<<"${result}")
+
+Updated:
+- ${env_file}
+
+Next:
+- Run: scripts/local-full-stack start
+EOF
+}
+
+cmd_start() {
+  require_configured_plane
+  prepare_codex_home
+  compose --profile orchestrator up -d --build symphony
+
+  cat <<EOF
+Symphony is running.
+
+Open:
+- Symphony dashboard: http://localhost:4001
+- Plane: ${plane_public_url}
+- Gitea repo: http://localhost:3000/forgeflow/demo-app
+
+Create a work item with scripts/local-full-stack create-task, or create one manually in Plane and set it to Todo.
+EOF
+}
+
+cmd_create_task() {
+  require_configured_plane
+
+  local title="${1:-Create a ForgeFlow generated file}"
+  local description="${2:-Create src/generated/demo.txt with a short ForgeFlow note and add a Markdown result file under forgeflow-results/.}"
+  local todo_state_id
+  local payload_path
+
+  todo_state_id="$(plane_state_id "Todo")"
+  payload_path="$(mktemp)"
+
+  python3 - "${title}" "${description}" "${todo_state_id}" > "${payload_path}" <<'PY'
+import json
+import sys
+
+title, description, todo_state_id = sys.argv[1:]
+print(json.dumps({
+    "name": title,
+    "description_html": f"<p>{description}</p>",
+    "priority": "none",
+    "state": todo_state_id,
+    "external_source": "forgeflow-local",
+}))
+PY
+
+  curl -fsS -X POST \
+    "${plane_public_url}/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/work-items/" \
+    -H "x-api-key: ${PLANE_API_KEY}" \
+    -H "Content-Type: application/json" \
+    --data-binary @"${payload_path}"
+
+  echo
+  echo "Task created. Watch http://localhost:4001 and Plane."
+}
+
+cmd_status() {
+  compose ps
+}
+
+cmd_logs() {
+  compose logs -f "${@:-symphony}"
+}
+
+cmd_down() {
+  compose --profile orchestrator down
+}
+
+cmd_reset() {
+  compose --profile orchestrator down -v
+  rm -rf "${root}/.local/codex-home"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/local-full-stack <command>
+
+Commands:
+  up            Start Plane, Gitea, and Codex SSH workers.
+  bootstrap-plane
+                Create the local Plane account, workspace, project, states, and API token.
+  start         Start Symphony after .local/full-stack.env is configured.
+  create-task   Create a Plane Todo work item through the Plane API.
+  status        Show local containers.
+  logs [svc]    Follow logs for a service, default: symphony.
+  down          Stop containers without deleting volumes.
+  reset         Stop containers and delete local Docker volumes.
+EOF
+}
+
+case "${1:-}" in
+  up)
+    cmd_up
+    ;;
+  bootstrap-plane)
+    cmd_bootstrap_plane
+    ;;
+  start)
+    cmd_start
+    ;;
+  create-task)
+    shift
+    cmd_create_task "$@"
+    ;;
+  status)
+    cmd_status
+    ;;
+  logs)
+    shift
+    cmd_logs "$@"
+    ;;
+  down)
+    cmd_down
+    ;;
+  reset)
+    cmd_reset
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

@@ -1,0 +1,2 @@
+.local/*
+!.local/full-stack.env.example

@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+workspace_name="$(basename "$(pwd)")"
+branch_name="forgeflow/${workspace_name}"
+result_file="forgeflow-results/${workspace_name}.md"
+
+required_env() {
+  local name="$1"
+  if [ -z "${!name:-}" ]; then
+    echo "Missing required environment variable: ${name}" >&2
+    exit 1
+  fi
+}
+
+required_env PLANE_API_BASE_URL
+required_env PLANE_API_KEY
+required_env PLANE_WORKSPACE_SLUG
+required_env PLANE_PROJECT_ID
+required_env PLANE_PROJECT_IDENTIFIER
+required_env GITEA_API_BASE_URL
+required_env GITEA_REPOSITORY_URL
+required_env GITEA_PUBLIC_REPOSITORY_URL
+
+FORGEFLOW_HISTORY_PATH="${FORGEFLOW_HISTORY_PATH:-/var/lib/forgeflow/execution-history/results.jsonl}"
+PLANE_PUBLIC_URL="${PLANE_PUBLIC_URL:-http://10.10.118.194}"
+
+mkdir -p "$(dirname "${result_file}")"
+
+git config user.name "ForgeFlow Codex Worker"
+git config user.email "codex-worker@forgeflow.local"
+
+status_before="$(git status --short)"
+
+if [ -z "${status_before}" ]; then
+  {
+    echo "# ForgeFlow Codex Result"
+    echo
+    echo "Codex completed the turn, but no repository changes were detected."
+    echo "Completed at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "${result_file}"
+else
+  {
+    echo "# ForgeFlow Codex Result"
+    echo
+    echo "Codex produced repository changes for ${workspace_name}."
+    echo "Completed at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo
+    echo "## Git status"
+    echo
+    echo '```text'
+    echo "${status_before}"
+    echo '```'
+  } > "${result_file}"
+fi
+
+git checkout -B "${branch_name}" >/dev/null
+git add -A
+git commit -m "feat: complete ${workspace_name} with codex" >/dev/null
+git push --force origin "${branch_name}" >/dev/null
+
+commit_sha="$(git rev-parse --short HEAD)"
+changed_files="$(git show --format= --name-only HEAD | sed '/^$/d')"
+patch_path="$(mktemp)"
+git show --format= --patch --no-ext-diff --unified=20 HEAD > "${patch_path}"
+
+project_owner="forgeflow"
+repo_name="demo-app"
+pr_payload_path="$(mktemp)"
+python3 - "${workspace_name}" "${branch_name}" > "${pr_payload_path}" <<'PY'
+import json
+import sys
+
+workspace_name, branch_name = sys.argv[1:]
+print(json.dumps({
+    "base": "main",
+    "head": branch_name,
+    "title": f"{workspace_name}: Codex generated change",
+    "body": "Created by the local ForgeFlow full-stack demo.",
+}))
+PY
+
+pr_response_path="$(mktemp)"
+curl -fsS -u forgeflow:forgeflow123 \
+  -X POST "${GITEA_API_BASE_URL}/repos/${project_owner}/${repo_name}/pulls" \
+  -H "Content-Type: application/json" \
+  --data-binary @"${pr_payload_path}" \
+  -o "${pr_response_path}" || true
+
+pr_url="$(python3 - "${pr_response_path}" "${GITEA_PUBLIC_REPOSITORY_URL}/pulls" "${GITEA_API_BASE_URL%/}" "${GITEA_PUBLIC_REPOSITORY_URL}" <<'PY'
+import json
+import pathlib
+import sys
+
+path, fallback, api_base_url, public_repository_url = sys.argv[1:]
+try:
+    data = json.loads(pathlib.Path(path).read_text())
+except Exception:
+    print(fallback)
+    raise SystemExit
+
+html_url = data.get("html_url") or fallback
+internal_base_url = api_base_url.rsplit("/api/v1", 1)[0]
+public_base_url = public_repository_url.rsplit("/forgeflow/demo-app", 1)[0]
+if html_url.startswith(internal_base_url):
+    html_url = public_base_url + html_url[len(internal_base_url):]
+print(html_url)
+PY
+)"
+
+issue_sequence="${workspace_name#${PLANE_PROJECT_IDENTIFIER}-}"
+issue_lookup_url="${PLANE_API_BASE_URL%/}/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/work-items/${PLANE_PROJECT_IDENTIFIER}-${issue_sequence}/"
+issue_json_path="$(mktemp)"
+curl -fsS "${issue_lookup_url}" \
+  -H "x-api-key: ${PLANE_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -o "${issue_json_path}"
+
+issue_id="$(python3 - "${issue_json_path}" <<'PY'
+import json
+import pathlib
+import sys
+
+print(json.loads(pathlib.Path(sys.argv[1]).read_text())["id"])
+PY
+)"
+
+states_json_path="$(mktemp)"
+curl -fsS "${PLANE_API_BASE_URL%/}/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/states/" \
+  -H "x-api-key: ${PLANE_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -o "${states_json_path}"
+
+done_state_id="$(
+  python3 - "${states_json_path}" <<'PY'
+import json
+import pathlib
+import sys
+
+payload = json.loads(pathlib.Path(sys.argv[1]).read_text())
+states = payload.get("results", payload) if isinstance(payload, dict) else payload
+for state in states:
+    if str(state.get("name", "")).lower() == "done":
+        print(state["id"])
+        raise SystemExit
+raise SystemExit("Plane state named Done was not found")
+PY
+)"
+
+comment_payload_path="$(mktemp)"
+python3 - "${workspace_name}" "${commit_sha}" "${pr_url}" "${changed_files}" "${patch_path}" > "${comment_payload_path}" <<'PY'
+import html
+import json
+import pathlib
+import sys
+
+workspace_name, commit_sha, pr_url, changed_files, patch_path = sys.argv[1:]
+patch = pathlib.Path(patch_path).read_text()[:12000]
+body = f"""
+<p>ForgeFlow completed <strong>{html.escape(workspace_name)}</strong>.</p>
+<p>Commit: <code>{html.escape(commit_sha)}</code></p>
+<p>Gitea pull request: <a href="{html.escape(pr_url)}">{html.escape(pr_url)}</a></p>
+<pre>{html.escape(changed_files)}</pre>
+<details><summary>Patch</summary><pre>{html.escape(patch)}</pre></details>
+"""
+print(json.dumps({
+    "comment_html": body,
+    "access": "EXTERNAL",
+    "external_source": "forgeflow-local",
+}))
+PY
+
+curl -fsS -X POST \
+  "${PLANE_API_BASE_URL%/}/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/work-items/${issue_id}/comments/" \
+  -H "x-api-key: ${PLANE_API_KEY}" \
+  -H "Content-Type: application/json" \
+  --data-binary @"${comment_payload_path}" >/dev/null
+
+state_payload_path="$(mktemp)"
+python3 - "${done_state_id}" > "${state_payload_path}" <<'PY'
+import json
+import sys
+
+print(json.dumps({"state": sys.argv[1]}))
+PY
+
+curl -fsS -X PATCH \
+  "${PLANE_API_BASE_URL%/}/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/work-items/${issue_id}/" \
+  -H "x-api-key: ${PLANE_API_KEY}" \
+  -H "Content-Type: application/json" \
+  --data-binary @"${state_payload_path}" >/dev/null
+
+mkdir -p "$(dirname "${FORGEFLOW_HISTORY_PATH}")"
+python3 - "${FORGEFLOW_HISTORY_PATH}" "${issue_json_path}" "${workspace_name}" "${commit_sha}" "${pr_url}" "${changed_files}" "${patch_path}" "${PLANE_PUBLIC_URL}" <<'PY'
+import json
+import pathlib
+import sys
+from datetime import datetime, timezone
+
+history_path, issue_json_path, workspace_name, commit_sha, pr_url, changed_files, patch_path, plane_public_url = sys.argv[1:]
+issue = json.loads(pathlib.Path(issue_json_path).read_text())
+patch = pathlib.Path(patch_path).read_text()[:12000]
+sequence_id = issue.get("sequence_id")
+tracker_url = f"{plane_public_url.rstrip('/')}/forgeflow/browse/{workspace_name}/"
+
+entry = {
+    "issue_id": issue.get("id"),
+    "issue_identifier": workspace_name,
+    "title": issue.get("name") or workspace_name,
+    "state": "Done",
+    "tracker_url": tracker_url,
+    "updated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    "result": {
+        "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "commit": commit_sha,
+        "pull_request_url": pr_url,
+        "changed_files": [line for line in changed_files.splitlines() if line.strip()],
+        "patch": patch,
+    },
+}
+
+with open(history_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+PY
+
+echo "ForgeFlow completed ${workspace_name}: ${pr_url}"
